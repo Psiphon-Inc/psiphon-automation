@@ -1894,7 +1894,8 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
                         inproxy_broker_session_private_key, inproxy_broker_public_key, inproxy_broker_obfuscation_root_secret,
                         inproxy_server_session_private_key, inproxy_server_public_key, inproxy_server_obfuscation_root_secret,
                         is_inproxy, inproxy_proxy_session_private_key, inproxy_proxy_public_key,
-                        run_packet_manipulator, mtls_client_key, mtls_client_cert):
+                        run_packet_manipulator, mtls_client_key, mtls_client_cert,
+                        light_certificate, light_private_key, light_root_obfuscation_secret, light_passthrough_address):
         return Host(id,
                     is_TCS,
                     TCS_type,
@@ -1940,7 +1941,11 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
                     inproxy_proxy_public_key,
                     run_packet_manipulator,
                     mtls_client_key,
-                    mtls_client_cert
+                    mtls_client_cert,
+                    light_certificate,
+                    light_private_key,
+                    light_root_obfuscation_secret,
+                    light_passthrough_address
                     )
 
     def get_server_object(self, id, host_id, ip_address, egress_ip_address, internal_ip_address, propagation_channel_id,
@@ -1949,7 +1954,8 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
                         ssh_host_key, TCS_ssh_private_key, ssh_obfuscated_port, ssh_obfuscated_quic_port,
                         ssh_obfuscated_tls_port, ssh_obfuscated_shadowsocks_port, ssh_obfuscated_tapdance_port, ssh_obfuscated_conjure_port,
                         ssh_inproxy_webrtc_port, ssh_obfuscated_inproxy_webrtc_port, ssh_obfuscated_quic_inproxy_webrtc_port,
-                        ssh_obfuscated_key, shadowsocks_key, alternate_ssh_obfuscated_ports, osl_ids, osl_discovery_date_range, configuration_version):
+                        ssh_obfuscated_key, shadowsocks_key, alternate_ssh_obfuscated_ports, osl_ids, osl_discovery_date_range, configuration_version,
+                        light_tls_ssh_port, light_quic_ssh_port):
         return Server(id,
                     host_id,
                     ip_address,
@@ -1983,7 +1989,9 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
                     alternate_ssh_obfuscated_ports,
                     osl_ids,
                     osl_discovery_date_range,
-                    configuration_version)
+                    configuration_version,
+                    light_tls_ssh_port,
+                    light_quic_ssh_port)
 
     def export_host_and_server(self, host_id_list):
 
@@ -2039,7 +2047,11 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
                         host.inproxy_proxy_public_key,
                         host.run_packet_manipulator,
                         host.mtls_client_key,
-                        host.mtls_client_cert)
+                        host.mtls_client_cert,
+                        host.light_certificate,
+                        host.light_private_key,
+                        host.light_root_obfuscation_secret,
+                        host.light_passthrough_address)
             for server in servers:
                 exp_server = (server.id,
                                 server.host_id,
@@ -2074,7 +2086,9 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
                                 server.alternate_ssh_obfuscated_ports,
                                 server.osl_ids,
                                 server.osl_discovery_date_range,
-                                server.configuration_version)
+                                server.configuration_version,
+                                server.light_tls_ssh_port,
+                                server.light_quic_ssh_port)
                 exp_servers_entry.append(exp_server)
 
             exp_entry.append([exp_host, exp_servers_entry])
@@ -3041,7 +3055,11 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
                         host.inproxy_proxy_public_key,
                         host.run_packet_manipulator,
                         host.mtls_client_key,
-                        host.mtls_client_cert)
+                        host.mtls_client_cert,
+                        host.light_certificate,
+                        host.light_private_key,
+                        host.light_root_obfuscation_secret,
+                        host.light_passthrough_address)
         self.__hosts_to_remove_from_providers.add(host_copy)
 
         # Mark host and its servers as deleted in the database. We keep the
