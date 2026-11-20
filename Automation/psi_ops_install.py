@@ -1046,6 +1046,12 @@ def install_TCS_firewall_rules(host, servers, TCS_psiphond_config_values, ssh_ip
                     accept_unfronted_rate_limit=accept_unfronted_rate_limit,
                     proto="tcp",
                     port=str(port))
+        elif protocol in (psi_ops_deploy.LIGHT_TLS_LISTENER_TUNNEL_PROTOCOL, psi_ops_deploy.LIGHT_QUIC_LISTENER_TUNNEL_PROTOCOL):
+            # Proxies relay many clients from one IP: use the in-proxy limit.
+            protocol_port_rule = accept_with_inproxy_limit_rate_template.format(
+                accept_unfronted_rate_limit=accept_unfronted_rate_limit,
+                proto="udp" if protocol == psi_ops_deploy.LIGHT_QUIC_LISTENER_TUNNEL_PROTOCOL else "tcp",
+                port=str(port))
         elif 'UNFRONTED-MEEK' in protocol:
             protocol_port_rule = accept_with_unfronted_limit_rate_template.format(
                 accept_unfronted_rate_limit=accept_unfronted_rate_limit,

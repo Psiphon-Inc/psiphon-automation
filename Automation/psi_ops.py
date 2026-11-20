@@ -42,7 +42,11 @@ import shutil
 import csv
 import hmac
 import hashlib
+import ipaddress
 import time
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 from pkg_resources import parse_version
 from multiprocessing.pool import ThreadPool
 from collections import defaultdict
@@ -287,7 +291,8 @@ Host = psi_utils.recordtype(
     'inproxy_broker_session_private_key, inproxy_broker_public_key, inproxy_broker_obfuscation_root_secret, ' +
     'inproxy_server_session_private_key, inproxy_server_public_key, inproxy_server_obfuscation_root_secret, ' +
     'is_inproxy, inproxy_proxy_session_private_key, inproxy_proxy_public_key, ' +
-    'run_packet_manipulator, mtls_client_key, mtls_client_cert',
+    'run_packet_manipulator, mtls_client_key, mtls_client_cert, ' +
+    'light_certificate, light_private_key, light_root_obfuscation_secret, light_passthrough_address',
     default=None)
 
 Server = psi_utils.recordtype(
@@ -300,7 +305,7 @@ Server = psi_utils.recordtype(
     'ssh_obfuscated_shadowsocks_port, ssh_obfuscated_tapdance_port, ssh_obfuscated_conjure_port, ' +
     'ssh_inproxy_webrtc_port, ssh_obfuscated_inproxy_webrtc_port, ssh_obfuscated_quic_inproxy_webrtc_port, ' +
     'ssh_obfuscated_key, shadowsocks_key, alternate_ssh_obfuscated_ports, osl_ids, osl_discovery_date_range, ' +
-    'configuration_version',
+    'configuration_version, light_tls_ssh_port, light_quic_ssh_port',
     default=None)
 
 # Server.configuration_version is emitted as the configuration version field in
@@ -320,16 +325,76 @@ def ServerCapabilities():
     for capability in ('handshake', 'VPN', 'SSH', 'OSSH'):
         capabilities[capability] = True
     # These are disabled by default
-    for capability in ('ssh-api-requests', 'FRONTED-MEEK', 'UNFRONTED-MEEK', 'UNFRONTED-MEEK-SESSION-TICKET', 'TLS', 'FRONTED-MEEK-TACTICS', 'QUIC', 'SHADOWSOCKS', 'TAPDANCE', 'CONJURE', 'FRONTED-MEEK-QUIC', 'FRONTED-MEEK-BROKER', 'INPROXY-WEBRTC-SSH', 'INPROXY-WEBRTC-OSSH', 'INPROXY-WEBRTC-QUIC-OSSH', 'INPROXY-WEBRTC-FRONTED-MEEK-OSSH'):
+    for capability in ('ssh-api-requests', 'FRONTED-MEEK', 'UNFRONTED-MEEK', 'UNFRONTED-MEEK-SESSION-TICKET', 'TLS', 'FRONTED-MEEK-TACTICS', 'QUIC', 'SHADOWSOCKS', 'TAPDANCE', 'CONJURE', 'FRONTED-MEEK-QUIC', 'FRONTED-MEEK-BROKER', 'INPROXY-WEBRTC-SSH', 'INPROXY-WEBRTC-OSSH', 'INPROXY-WEBRTC-QUIC-OSSH', 'INPROXY-WEBRTC-FRONTED-MEEK-OSSH') + psi_ops_deploy.LIGHT_TUNNEL_PROTOCOLS:
         capabilities[capability] = False
     return capabilities
 
 
 def copy_server_capabilities(caps):
     capabilities = {}
-    for capability in ('handshake', 'ssh-api-requests', 'VPN', 'SSH', 'OSSH', 'FRONTED-MEEK', 'UNFRONTED-MEEK', 'UNFRONTED-MEEK-SESSION-TICKET', 'TLS', 'FRONTED-MEEK-TACTICS', 'QUIC', 'SHADOWSOCKS', 'TAPDANCE', 'CONJURE', 'FRONTED-MEEK-QUIC', 'FRONTED-MEEK-BROKER', 'INPROXY-WEBRTC-SSH', 'INPROXY-WEBRTC-OSSH', 'INPROXY-WEBRTC-QUIC-OSSH', 'INPROXY-WEBRTC-FRONTED-MEEK-OSSH'):
+    for capability in ('handshake', 'ssh-api-requests', 'VPN', 'SSH', 'OSSH', 'FRONTED-MEEK', 'UNFRONTED-MEEK', 'UNFRONTED-MEEK-SESSION-TICKET', 'TLS', 'FRONTED-MEEK-TACTICS', 'QUIC', 'SHADOWSOCKS', 'TAPDANCE', 'CONJURE', 'FRONTED-MEEK-QUIC', 'FRONTED-MEEK-BROKER', 'INPROXY-WEBRTC-SSH', 'INPROXY-WEBRTC-OSSH', 'INPROXY-WEBRTC-QUIC-OSSH', 'INPROXY-WEBRTC-FRONTED-MEEK-OSSH') + psi_ops_deploy.LIGHT_TUNNEL_PROTOCOLS:
         capabilities[capability] = caps[capability]
     return capabilities
+
+
+# Light tunnel dial authorizations. Must match SignTunnelDialAuthorization in
+# psiphon-tunnel-core psiphon/common/light/tunnel.go.
+
+LIGHT_TUNNEL_DIAL_AUTHORIZATION_VERSION = 1
+LIGHT_TUNNEL_DIAL_AUTHORIZATION_SIGNATURE_DOMAIN = b'Psiphon-Light-Tunnel-Dial-Authorization-v1\x00'
+LIGHT_TUNNEL_DIAL_AUTHORIZATION_MAX_SIZE = 1024
+LIGHT_ROOT_OBFUSCATION_SECRET_SIZE = 32
+
+
+def _cbor_head(major_type, value):
+    if value < 24:
+        return bytes([(major_type << 5) | value])
+    if value < 0x100:
+        return bytes([(major_type << 5) | 24, value])
+    if value < 0x10000:
+        return bytes([(major_type << 5) | 25]) + value.to_bytes(2, 'big')
+    if value < 0x100000000:
+        return bytes([(major_type << 5) | 26]) + value.to_bytes(4, 'big')
+    return bytes([(major_type << 5) | 27]) + value.to_bytes(8, 'big')
+
+
+def _cbor_encode_int_keyed_map(fields):
+    # Canonical CBOR for a Go "keyasint,omitempty" struct: zero values are
+    # omitted and keys are in numeric order.
+    items = [(key, value) for key, value in sorted(fields.items()) if value]
+    encoded = _cbor_head(5, len(items))
+    for key, value in items:
+        assert(0 <= key < 24)
+        encoded += _cbor_head(0, key)
+        if isinstance(value, int):
+            assert(value >= 0)
+            encoded += _cbor_head(0, value)
+        else:
+            value = bytes(value)
+            encoded += _cbor_head(2, len(value)) + value
+    return encoded
+
+
+def sign_light_dial_authorization(base64_private_key, ip_address, verify_pin, root_obfuscation_secret, tls_port, quic_port):
+    assert(len(ip_address) in (4, 16))
+    assert(len(verify_pin) == 32)
+    assert(len(root_obfuscation_secret) == LIGHT_ROOT_OBFUSCATION_SECRET_SIZE)
+    assert(tls_port or quic_port)
+    assert(0 <= tls_port <= 65535 and 0 <= quic_port <= 65535)
+    private_key = base64.b64decode(base64_private_key)
+    assert(len(private_key) == 64)
+    payload = _cbor_encode_int_keyed_map({
+        1: LIGHT_TUNNEL_DIAL_AUTHORIZATION_VERSION,
+        2: ip_address,
+        3: verify_pin,
+        4: root_obfuscation_secret,
+        5: tls_port,
+        6: quic_port})
+    signature = ed25519.Ed25519PrivateKey.from_private_bytes(private_key[:32]).sign(
+        LIGHT_TUNNEL_DIAL_AUTHORIZATION_SIGNATURE_DOMAIN + payload)
+    encoded = _cbor_encode_int_keyed_map({1: signature, 2: payload})
+    assert(len(encoded) <= LIGHT_TUNNEL_DIAL_AUTHORIZATION_MAX_SIZE)
+    return encoded
 
 
 ClientVersion = psi_utils.recordtype(
@@ -563,6 +628,10 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
         self.__mtls_ca_key_pair = None
         self.__dsl_server_ca_cert = None
 
+        # (<base64 public key>, <base64 private key>) for signing Light dial
+        # authorizations. Light proxies are configured with the public key.
+        self.__light_dial_authorization_signing_key_pair = None
+
         self.__exchange_obfuscation_key = base64.b64encode(os.urandom(32)).decode()
 
         self.__ssh_ip_address_whitelist = []
@@ -579,7 +648,7 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
         if initialize_plugins:
             self.initialize_plugins()
 
-    class_version = '0.85'
+    class_version = '0.86'
 
     def upgrade(self):
         if cmp(parse_version(self.version), parse_version('0.1')) < 0:
@@ -1068,6 +1137,19 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
                 host.mtls_client_key = None
                 host.mtls_client_cert = None
             self.version = '0.85'
+        if cmp(parse_version(self.version), parse_version('0.86')) < 0:
+            self.__light_dial_authorization_signing_key_pair = None
+            for host in list(self.__hosts.values()) + list(self.__deleted_hosts) + list(self.__hosts_to_remove_from_providers) + list(self.__paused_hosts.values()):
+                host.light_certificate = None
+                host.light_private_key = None
+                host.light_root_obfuscation_secret = None
+                host.light_passthrough_address = None
+            for server in list(self.__servers.values()) + list(self.__deleted_servers.values()) + list(self.__paused_servers.values()):
+                for capability in psi_ops_deploy.LIGHT_TUNNEL_PROTOCOLS:
+                    server.capabilities[capability] = False
+                server.light_tls_ssh_port = None
+                server.light_quic_ssh_port = None
+            self.version = '0.86'
 
 
     def initialize_plugins(self):
@@ -2341,6 +2423,64 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
         host.meek_server_fronting_domain = meek_server_fronting_domain
         host.meek_server_fronting_host = meek_server_fronting_host
         self.setup_meek_parameters_for_host(host, None)
+
+        self.install_meek_for_host(host)
+
+    def create_light_dial_authorization_signing_key_pair(self):
+        # Run once: a new key pair invalidates deployed dial authorizations.
+        assert(self.__light_dial_authorization_signing_key_pair is None)
+        private_key = ed25519.Ed25519PrivateKey.generate()
+        seed = private_key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+        public_key = private_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        # Go ed25519.PrivateKey encoding: seed followed by public key.
+        self.__light_dial_authorization_signing_key_pair = (
+            base64.b64encode(public_key).decode(),
+            base64.b64encode(seed + public_key).decode())
+
+    def get_light_dial_authorization_public_key(self):
+        if self.__light_dial_authorization_signing_key_pair is None:
+            return None
+        return self.__light_dial_authorization_signing_key_pair[0]
+
+    def setup_light_for_server(self, server_id, light_tls_ssh_port=None, light_quic_ssh_port=None):
+        # Enables the Light TLS and/or QUIC listener on a TCS server.
+        server = self.__servers[server_id]
+        host = self.__hosts[server.host_id]
+        assert(host.is_TCS)
+        assert(light_tls_ssh_port or light_quic_ssh_port)
+        assert(self.__light_dial_authorization_signing_key_pair is not None)
+
+        light_listeners = (psi_ops_deploy.LIGHT_TLS_LISTENER_TUNNEL_PROTOCOL, psi_ops_deploy.LIGHT_QUIC_LISTENER_TUNNEL_PROTOCOL)
+        other_ports = [(protocol, port) for protocol, port in psi_ops_deploy.get_supported_protocol_ports(host, server).items() if protocol not in light_listeners]
+        used_udp_ports = set([int(port) for protocol, port in other_ports if 'QUIC' in protocol])
+        used_tcp_ports = set([int(port) for protocol, port in other_ports if 'QUIC' not in protocol])
+        if server.capabilities['handshake']:
+            used_tcp_ports.add(int(server.web_server_port))
+
+        if light_tls_ssh_port:
+            light_tls_ssh_port = int(light_tls_ssh_port)
+            assert(light_tls_ssh_port not in used_tcp_ports)
+            assert(light_tls_ssh_port != int(host.ssh_port))
+            assert(len(self.__passthrough_addresses) > 0)
+            host.light_passthrough_address = random.choice(self.__passthrough_addresses) + ':' + str(light_tls_ssh_port)
+            server.light_tls_ssh_port = light_tls_ssh_port
+            for capability in psi_ops_deploy.LIGHT_TLS_EGRESS_TUNNEL_PROTOCOLS:
+                server.capabilities[capability] = True
+
+        if light_quic_ssh_port:
+            light_quic_ssh_port = int(light_quic_ssh_port)
+            assert(light_quic_ssh_port not in used_udp_ports)
+            server.light_quic_ssh_port = light_quic_ssh_port
+            for capability in psi_ops_deploy.LIGHT_QUIC_EGRESS_TUNNEL_PROTOCOLS:
+                server.capabilities[capability] = True
+
+        if not host.light_certificate:
+            host.light_certificate, host.light_private_key = psi_ops_install.generate_self_signed_certificate()
+        if not host.light_root_obfuscation_secret:
+            host.light_root_obfuscation_secret = binascii.hexlify(os.urandom(LIGHT_ROOT_OBFUSCATION_SECRET_SIZE)).decode()
+
+        # Server entry changed.
+        server.configuration_version += 1
 
         self.install_meek_for_host(host)
 
@@ -4654,6 +4794,22 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
             if server.ssh_obfuscated_quic_inproxy_webrtc_port:
                 extended_config['inproxyQUICPort'] = int(server.ssh_obfuscated_quic_inproxy_webrtc_port)
 
+        light_dial_authorization = self.__get_light_dial_authorization(host, server)
+        if light_dial_authorization:
+            extended_config['lightDialAuthorization'] = base64.b64encode(light_dial_authorization).decode()
+            if psi_ops_deploy.server_runs_light_tls(server):
+                extended_config['lightTlsSSHPort'] = int(server.light_tls_ssh_port)
+            if psi_ops_deploy.server_runs_light_quic(server):
+                extended_config['lightQuicSSHPort'] = int(server.light_quic_ssh_port)
+        if server_capabilities:
+            # Advertise only the Light protocols the dial authorization covers.
+            for capability in psi_ops_deploy.LIGHT_TLS_EGRESS_TUNNEL_PROTOCOLS:
+                if not light_dial_authorization or 'lightTlsSSHPort' not in extended_config:
+                    server_capabilities[capability] = False
+            for capability in psi_ops_deploy.LIGHT_QUIC_EGRESS_TUNNEL_PROTOCOLS:
+                if not light_dial_authorization or 'lightQuicSSHPort' not in extended_config:
+                    server_capabilities[capability] = False
+
         # Don't include this capability in server entries
         server_capabilities.pop('FRONTED-MEEK-BROKER')
 
@@ -4714,6 +4870,24 @@ class PsiphonNetwork(psi_ops_cms.PersistentObject):
             encoded_server_entry = self.sign_encoded_server_entry(encoded_server_entry)
 
         return encoded_server_entry
+
+    def __get_light_dial_authorization(self, host, server):
+        # Covers the host's Light certificate, obfuscation secret and ports.
+        if (self.__light_dial_authorization_signing_key_pair is None or
+                not psi_ops_deploy.server_runs_light(server) or
+                not host.light_certificate or
+                not host.light_root_obfuscation_secret):
+            return None
+        certificate = x509.load_pem_x509_certificate(host.light_certificate.encode())
+        verify_pin = hashlib.sha256(certificate.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).digest()
+        return sign_light_dial_authorization(
+            self.__light_dial_authorization_signing_key_pair[1],
+            ipaddress.ip_address(server.ip_address).packed,
+            verify_pin,
+            binascii.unhexlify(host.light_root_obfuscation_secret),
+            int(server.light_tls_ssh_port) if psi_ops_deploy.server_runs_light_tls(server) else 0,
+            int(server.light_quic_ssh_port) if psi_ops_deploy.server_runs_light_quic(server) else 0)
 
     def sign_encoded_server_entry(self, encoded_server_entry):
         server_entry_signer_binary = 'server-entry-signer.exe'
