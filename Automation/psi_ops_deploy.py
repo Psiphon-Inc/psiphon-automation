@@ -112,6 +112,16 @@ TCS_INPROXY_WEBRTC_QUIC_OSSH_DOCKER_PORT = 1039
 TCS_TLS_OSSH_DOCKER_PORT = 1040
 TCS_SHADOWSOCKS_OSSH_DOCKER_PORT = 1041
 TCS_INPROXY_WEBRTC_FRONTED_MEEK_OSSH_DOCKER_PORT = 1042
+TCS_LIGHT_TLS_SSH_DOCKER_PORT = 1043
+TCS_LIGHT_QUIC_SSH_DOCKER_PORT = 1044
+
+# LIGHT-<ingress>-<egress>-SSH. psiphond runs one Light listener per egress
+# transport, serving both ingress variants.
+LIGHT_TLS_EGRESS_TUNNEL_PROTOCOLS = ('LIGHT-TLS-TLS-SSH', 'LIGHT-QUIC-TLS-SSH')
+LIGHT_QUIC_EGRESS_TUNNEL_PROTOCOLS = ('LIGHT-TLS-QUIC-SSH', 'LIGHT-QUIC-QUIC-SSH')
+LIGHT_TUNNEL_PROTOCOLS = LIGHT_TLS_EGRESS_TUNNEL_PROTOCOLS + LIGHT_QUIC_EGRESS_TUNNEL_PROTOCOLS
+LIGHT_TLS_LISTENER_TUNNEL_PROTOCOL = 'LIGHT-TLS-TLS-SSH'
+LIGHT_QUIC_LISTENER_TUNNEL_PROTOCOL = 'LIGHT-QUIC-QUIC-SSH'
 
 TCS_PSIPHOND_HOT_RELOAD_SIGNAL_COMMAND = 'systemctl kill --signal=USR1 psiphond'
 TCS_PSIPHOND_STOP_ESTABLISHING_TUNNELS_SIGNAL_COMMAND = 'systemctl kill --signal=TSTP psiphond'
@@ -424,6 +434,21 @@ def make_psiphond_config(host, server, own_encoded_server_entries, server_entry_
             if tunnel_protocol_supports_passthrough(protocol):
                 config['TunnelProtocolPassthroughAddresses'][protocol] = host.passthrough_address
 
+    if server_runs_light(server):
+        config['LightCertificate'] = host.light_certificate
+        config['LightPrivateKey'] = host.light_private_key
+        config['LightRootObfuscationSecret'] = host.light_root_obfuscation_secret
+        # Required for the Light TLS listener. Separate from
+        # host.passthrough_address, which applies to other protocols.
+        if LIGHT_TLS_LISTENER_TUNNEL_PROTOCOL in config['TunnelProtocolPorts']:
+            assert(host.light_passthrough_address)
+            config.setdefault('TunnelProtocolPassthroughAddresses', {})
+            config['TunnelProtocolPassthroughAddresses'][LIGHT_TLS_LISTENER_TUNNEL_PROTOCOL] = host.light_passthrough_address
+        # Optional, for trusted proxies such as Hosted Conduit.
+        light_trusted_proxy_authorization_public_key = TCS_psiphond_config_values.get('LightTrustedProxyAuthorizationPublicKey', None)
+        if light_trusted_proxy_authorization_public_key:
+            config['LightTrustedProxyAuthorizationPublicKey'] = light_trusted_proxy_authorization_public_key
+
     if not host.passthrough_version:
         config['LegacyPassthrough'] = True
     elif host.passthrough_version == 2:
@@ -452,7 +477,7 @@ def make_psiphond_config(host, server, own_encoded_server_entries, server_entry_
     config['SSHUserName'] = server.ssh_username
     config['SSHPassword'] = server.ssh_password
 
-    if server.capabilities['SSH'] or server.capabilities['OSSH'] or server.capabilities['FRONTED-MEEK'] or server.capabilities['FRONTED-MEEK-QUIC'] or server.capabilities['UNFRONTED-MEEK'] or server.capabilities['UNFRONTED-MEEK-SESSION-TICKET'] or server.capabilities['QUIC'] or server.capabilities['TLS'] or server.capabilities['SHADOWSOCKS'] or server.capabilities['TAPDANCE'] or server.capabilities['CONJURE'] or server.capabilities['INPROXY-WEBRTC-OSSH'] or server.capabilities['INPROXY-WEBRTC-QUIC-OSSH'] or server.capabilities['INPROXY-WEBRTC-FRONTED-MEEK-OSSH']:
+    if server.capabilities['SSH'] or server.capabilities['OSSH'] or server.capabilities['FRONTED-MEEK'] or server.capabilities['FRONTED-MEEK-QUIC'] or server.capabilities['UNFRONTED-MEEK'] or server.capabilities['UNFRONTED-MEEK-SESSION-TICKET'] or server.capabilities['QUIC'] or server.capabilities['TLS'] or server.capabilities['SHADOWSOCKS'] or server.capabilities['TAPDANCE'] or server.capabilities['CONJURE'] or server.capabilities['INPROXY-WEBRTC-OSSH'] or server.capabilities['INPROXY-WEBRTC-QUIC-OSSH'] or server.capabilities['INPROXY-WEBRTC-FRONTED-MEEK-OSSH'] or server_runs_light(server):
         config['ObfuscatedSSHKey'] = server.ssh_obfuscated_key
 
     if server.capabilities['SHADOWSOCKS']:
@@ -554,12 +579,14 @@ def get_supported_protocol_ports(host, server, **kwargs):
         ('CONJURE-OSSH', TCS_CONJURE_OSSH_DOCKER_PORT),
         ('INPROXY-WEBRTC-SSH', TCS_INPROXY_WEBRTC_SSH_DOCKER_PORT),
         ('INPROXY-WEBRTC-OSSH', TCS_INPROXY_WEBRTC_OSSH_DOCKER_PORT),
+        (LIGHT_TLS_LISTENER_TUNNEL_PROTOCOL, TCS_LIGHT_TLS_SSH_DOCKER_PORT),
     ]
 
     if quic_ports:
         TCS_protocols += [
             ('QUIC-OSSH', TCS_QUIC_OSSH_DOCKER_PORT),
-            ('INPROXY-WEBRTC-QUIC-OSSH', TCS_INPROXY_WEBRTC_QUIC_OSSH_DOCKER_PORT)
+            ('INPROXY-WEBRTC-QUIC-OSSH', TCS_INPROXY_WEBRTC_QUIC_OSSH_DOCKER_PORT),
+            (LIGHT_QUIC_LISTENER_TUNNEL_PROTOCOL, TCS_LIGHT_QUIC_SSH_DOCKER_PORT),
         ]
 
     if meek_ports:
@@ -631,7 +658,25 @@ def get_supported_protocol_ports(host, server, **kwargs):
         if protocol == 'INPROXY-WEBRTC-FRONTED-MEEK-OSSH' and server.capabilities['INPROXY-WEBRTC-FRONTED-MEEK-OSSH']:
                 supported_protocol_ports[protocol] = 443 if external_ports else docker_port
 
+        if protocol == LIGHT_TLS_LISTENER_TUNNEL_PROTOCOL and server_runs_light_tls(server):
+                supported_protocol_ports[protocol] = int(server.light_tls_ssh_port) if external_ports else docker_port
+
+        if protocol == LIGHT_QUIC_LISTENER_TUNNEL_PROTOCOL and server_runs_light_quic(server):
+                supported_protocol_ports[protocol] = int(server.light_quic_ssh_port) if external_ports else docker_port
+
     return supported_protocol_ports
+
+
+def server_runs_light_tls(server):
+    return bool(server.light_tls_ssh_port) and any(server.capabilities.get(protocol) for protocol in LIGHT_TLS_EGRESS_TUNNEL_PROTOCOLS)
+
+
+def server_runs_light_quic(server):
+    return bool(server.light_quic_ssh_port) and any(server.capabilities.get(protocol) for protocol in LIGHT_QUIC_EGRESS_TUNNEL_PROTOCOLS)
+
+
+def server_runs_light(server):
+    return server_runs_light_tls(server) or server_runs_light_quic(server)
 
 
 def server_supports_passthrough(server, host):
