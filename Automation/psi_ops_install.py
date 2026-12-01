@@ -1544,6 +1544,7 @@ threshold_load_per_cpu=0.90 #Percentage of Total CPU load.
 percent_threshold_max_memory=$((8 * 1024 * 1024))
 memory_threshold_percent=25
 high_memory_threshold=$((2 * 1024 * 1024))
+high_memory_threshold_percent=10
 threshold_syn_sent=100000
 threshold_conntrack_percent=90
 default_global_cap_kbps=$((1000 * 1000))
@@ -1583,7 +1584,11 @@ calc_min_free_kb() {
   if [ "$total_kb" -le "$percent_threshold_max_memory" ]; then
     echo $(( total_kb * memory_threshold_percent / 100 ))
   else
-    echo "$high_memory_threshold"
+    local t=$(( total_kb * high_memory_threshold_percent / 100 ))
+    if [ "$t" -lt "$high_memory_threshold" ]; then
+      t="$high_memory_threshold"
+    fi
+    echo "$t"
   fi
 }
 
