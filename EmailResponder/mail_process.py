@@ -29,6 +29,9 @@ import tempfile
 import dkim
 import authres
 import errno
+from typing import Dict, FrozenSet, NamedTuple, Optional
+
+import dns.resolver
 
 from logger import logger, logger_json
 import settings
@@ -117,67 +120,85 @@ class MailResponder(object):
             logger.info('fail: blacklist')
             return False
 
-        # Process each config entry found the for the requested address separately.
-        # Don't fail out early, since the other email send method has a chance
-        # to succeed even if one fails. (I.e., SMTP will succeed even if there's
-        # a SES service problem.)
-        full_success = True
+        provider = _get_provider(self._requester_addr)
+
+        # Process each config entry found for the requested address separately.
+        # Don't fail out early, since the other replies have a chance to
+        # succeed even if one fails. (E.g., SES will succeed even if the
+        # attachment reply is refused.) The request is a success if any reply
+        # was sent.
+        sent_count = 0
         for conf in request_conf:
-            attachments = None
-            if conf['attachments']:
-                if _DISABLE_ATTACHMENTS:
-                    continue
+            try:
+                if self._send_reply(conf, provider):
+                    sent_count += 1
+            except sendmail.AddressSESBlacklisted as ex:
+                logger.critical('fail: requester address blacklisted by SES: %s' % ex)
+            except Exception as ex:
+                logger.critical('fail: reply exception: %s: %s', ex, traceback.format_exc())
 
-                attachments = []
-                for attachment_info in conf['attachments']:
-                    bucketname, bucket_filename, attachment_filename = attachment_info
-                    attachment_file = aws_helpers.get_s3_attachment(
-                        settings.ATTACHMENT_CACHE_DIR, bucketname, bucket_filename)
-                    attachment_filename = _make_attachment_safe_for_provider(
-                        self._requester_addr, attachment_filename)
-                    attachments.append((attachment_file, attachment_filename,))
+        return sent_count > 0
 
-            extra_headers = {
-                'Reply-To': self.requested_addr,
-                'Auto-Submitted': 'auto-replied' }
+    def _send_reply(self, conf, provider):
+        '''
+        Sends the reply described by one config entry. Returns True if it was
+        sent, False if it was skipped or failed. May raise exceptions.
+        '''
 
-            if self._requester_msgid:
-                extra_headers['In-Reply-To'] = self._requester_msgid
-                extra_headers['References'] = self._requester_msgid
+        attachments = None
+        if conf['attachments']:
+            if _DISABLE_ATTACHMENTS:
+                return False
 
-            raw_response = sendmail.create_raw_email(self._requester_addr,
+            for _, _, attachment_filename in conf['attachments']:
+                if not provider.accepts_attachment(attachment_filename):
+                    logger.info('skip: %s blocks %s', provider.name, attachment_filename)
+                    return False
+
+            attachments = []
+            for bucketname, bucket_filename, attachment_filename in conf['attachments']:
+                attachment_file = aws_helpers.get_s3_attachment(
+                    settings.ATTACHMENT_CACHE_DIR, bucketname, bucket_filename)
+                attachments.append((attachment_file,
+                                    provider.attachment_display_filename(attachment_filename)))
+
+        extra_headers = {
+            'Reply-To': self.requested_addr,
+            'Auto-Submitted': 'auto-replied' }
+
+        if self._requester_msgid:
+            extra_headers['In-Reply-To'] = self._requester_msgid
+            extra_headers['References'] = self._requester_msgid
+
+        raw_response = sendmail.create_raw_email(self._requester_addr,
+                                                 self._response_from_addr,
+                                                 self._subject,
+                                                 conf['body'],
+                                                 attachments,
+                                                 extra_headers)
+
+        if not raw_response:
+            return False
+
+        if conf.get('send_method', '').upper() != 'SES':
+            # If sending via SES, we'll use its DKIM facility -- so don't do it here.
+            raw_response = _dkim_sign_email(raw_response)
+
+        response_size = len(raw_response.encode('utf-8'))
+        if attachments and response_size > provider.max_message_size:
+            logger.info('skip: %s max message size %d < %d',
+                        provider.name, provider.max_message_size, response_size)
+            return False
+
+        if conf.get('send_method', '').upper() == 'SES':
+            return sendmail.send_raw_email_amazonses(raw_response,
                                                      self._response_from_addr,
-                                                     self._subject,
-                                                     conf['body'],
-                                                     attachments,
-                                                     extra_headers)
+                                                     self._requester_addr,
+                                                     settings.AWS_REGION)
 
-            if not raw_response:
-                full_success = False
-                continue
-
-            if conf.get('send_method', '').upper() == 'SES':
-                # If sending via SES, we'll use its DKIM facility -- so don't do it here.
-                try:
-                    if not sendmail.send_raw_email_amazonses(raw_response,
-                                                             self._response_from_addr,
-                                                             self._requester_addr,
-                                                             settings.AWS_REGION):
-                        return False
-                except sendmail.AddressSESBlacklisted as ex:
-                    logger.critical('fail: requester address blacklisted by SES: %s' % ex)
-                    full_success = False
-                    continue
-            else:
-                raw_response = _dkim_sign_email(raw_response)
-
-                if not sendmail.send_raw_email_smtp(raw_response,
-                                                    settings.COMPLAINTS_ADDRESS,  # will be Return-Path
-                                                    self._requester_addr):
-                    full_success = False
-                    continue
-
-        return full_success
+        return sendmail.send_raw_email_smtp(raw_response,
+                                            settings.COMPLAINTS_ADDRESS,  # will be Return-Path
+                                            self._requester_addr)
 
     def _check_blacklist(self):
         '''
@@ -455,43 +476,135 @@ def _dkim_sign_email(raw_email: str) -> str:
     return sig.decode('utf-8') + raw_email
 
 
-_RESTRICTED_ATTACHMENTS_PROVIDERS = (re.compile(r'^(gmail)|(googlemail)\..+$'),
-                                     re.compile(r'^psiphon.ca$'),
-                                     re.compile(r'^(outlook)|(hotmail)\..+$'),
-                                    )
-
-def _make_attachment_safe_for_provider(email_addr, attachment_filename):
-    # type: (str, str) -> str
+class EmailProvider(NamedTuple):
     '''
-    Some email providers -- like Gmail -- are more restrictive in the attachments they
-    allow and therefore require different (generally user-unfriendly), tricks to get
-    attachments through.
-    attachment_filename is returned unmodified if email_addr's provider does not require
-    special tactics.
+    What an email provider accepts in the attachment replies we send.
     '''
 
-    email_provider = email_addr[email_addr.rindex('@') + 1:]
+    name: str
 
-    file_base, file_ext = os.path.splitext(attachment_filename)
+    # Matched against the recipient domain's MX host and against the
+    # recipient domain itself. Matching the MX host catches domains hosted by
+    # the provider, such as Google Workspace domains.
+    hosts: Optional[re.Pattern]
 
-    for provider_regex in _RESTRICTED_ATTACHMENTS_PROVIDERS:
-        if provider_regex.match(email_provider):
-            if file_ext == '.exe':
-                # Gmail rejects '.exe' files. Also if they're renamed to '.ex_' (our old
-                # trick). Also if they're in a zip file. However, for some baffling
-                # reason, Gmail allows '.exe' files if they don't have any extension.
-                # (Gmail also allows executables with a '.txt' extension, but renaming
-                # those files is difficult for users who have "hide known extensions"
-                # enabled in Windows Explorer, which is the default.)
-                file_ext = ''
-            elif file_ext == '.apk':
-                # Gmail rejects '.apk' files. However, simply renaming the extension
-                # defeats the blocking (for now).
-                file_ext = '.ap_'
+    # Attachment extensions (like '.exe') that the provider rejects. A reply
+    # with such an attachment is not sent.
+    blocked_extensions: FrozenSet[str]
 
-            break
+    # Attachment extensions that are renamed when sent to the provider, like
+    # {'.exe': ''}. The reply body tells the user to rename the file.
+    renamed_extensions: Dict[str, str]
 
-    return file_base + file_ext
+    # The largest message, in bytes, the provider accepts. Larger attachment
+    # replies are not sent. Most values are the SIZE advertised by the
+    # provider's MX host (RFC 1870), probed 2026-12-03.
+    max_message_size: int
+
+    def accepts_attachment(self, attachment_filename: str) -> bool:
+        return os.path.splitext(attachment_filename)[1].lower() not in self.blocked_extensions
+
+    def attachment_display_filename(self, attachment_filename: str) -> str:
+        file_base, file_ext = os.path.splitext(attachment_filename)
+        return file_base + self.renamed_extensions.get(file_ext.lower(), file_ext)
+
+
+_MB = 1024 * 1024
+
+# Used for providers not in _EMAIL_PROVIDERS. Most providers accept messages
+# of this size.
+_DEFAULT_EMAIL_PROVIDER = EmailProvider('default', None, frozenset(), {}, 25 * _MB)
+
+# The rejections recorded here were seen in our mail logs from 2026-10-28 to
+# 2026-12-02.
+_EMAIL_PROVIDERS = (
+    # Rejects both with "552-5.7.0 This message was blocked because its
+    # content presents a potential security issue", including an '.exe'
+    # with no extension.
+    EmailProvider('google',
+                  re.compile(r'(^|\.)(google|googlemail|gmail)\.com$'),
+                  frozenset(['.exe', '.apk']), {},
+                  _DEFAULT_EMAIL_PROVIDER.max_message_size),
+    # Rejects '.exe' with "554 Message not allowed".
+    EmailProvider('yahoo',
+                  re.compile(r'(^|\.)yahoodns\.net$|^(yahoo|ymail|rocketmail)\.[a-z.]+$|^aol\.com$'),
+                  frozenset(['.exe']), {}, 41943040),
+    # Accepts an '.exe' with no extension. Outlook on the web blocks downloads
+    # of '.exe' and '.apk' attachments.
+    EmailProvider('outlook',
+                  re.compile(r'\.olc\.protection\.outlook\.com$|^(outlook|hotmail|live)\.[a-z.]+$|^msn\.com$'),
+                  frozenset(), {'.exe': ''}, 49283072),
+    EmailProvider('netease',
+                  re.compile(r'(^|\.)netease\.com$|^(163|126)\.com$|^yeah\.net$'),
+                  frozenset(['.exe']), {}, 73400320),
+    EmailProvider('ukr.net',
+                  re.compile(r'(^|\.)ukr\.net$'),
+                  frozenset(['.exe']), {}, 42991616),
+    EmailProvider('mail.ir',
+                  re.compile(r'(^|\.)mail\.ir$'),
+                  frozenset(['.exe']), {}, 29360128),
+    EmailProvider('naver',
+                  re.compile(r'(^|\.)naver\.com$'),
+                  frozenset(['.exe']), {}, 41943040),
+    EmailProvider('mail.ru',
+                  re.compile(r'(^|\.)mail\.ru$|^(list|bk|inbox|internet)\.ru$'),
+                  frozenset(), {}, 73400320),
+    EmailProvider('yandex',
+                  re.compile(r'(^|\.)yandex\.[a-z.]+$|^ya\.ru$'),
+                  frozenset(), {}, 53477376),
+    EmailProvider('qq',
+                  re.compile(r'(^|\.)qq\.com$'),
+                  frozenset(), {}, 66060288),
+    EmailProvider('icloud',
+                  re.compile(r'(^|\.)icloud\.com$|^(me|mac)\.com$'),
+                  frozenset(), {}, 28311552),
+    EmailProvider('proton',
+                  re.compile(r'(^|\.)protonmail\.ch$|^(proton\.me|protonmail\.com|pm\.me)$'),
+                  frozenset(), {}, 71500000),
+    EmailProvider('rambler',
+                  re.compile(r'(^|\.)rambler\.ru$'),
+                  frozenset(), {}, 105906176),
+    EmailProvider('seznam',
+                  re.compile(r'(^|\.)seznam\.cz$|^(email|post)\.cz$'),
+                  frozenset(), {}, 52428800),
+    EmailProvider('gmx',
+                  re.compile(r'(^|\.)gmx\.[a-z.]+$|(^|\.)web\.de$'),
+                  frozenset(), {}, 157286400),
+    EmailProvider('zoho',
+                  re.compile(r'(^|\.)zoho(mail)?\.[a-z.]+$'),
+                  frozenset(), {}, 32505856),
+)
+
+
+def _get_mx_host(domain: str) -> Optional[str]:
+    '''
+    Returns the most preferred MX host for the domain, or None if the lookup
+    fails.
+    '''
+    try:
+        answer = dns.resolver.resolve(domain, 'MX', lifetime=5)
+        mx = min(answer, key=lambda rr: rr.preference)
+        return str(mx.exchange).rstrip('.').lower()
+    except Exception as ex:
+        logger.info('MX lookup failed: %s', type(ex).__name__)
+        return None
+
+
+def _get_provider(email_addr: str) -> EmailProvider:
+    '''
+    Returns the EmailProvider for the address, matching first on its domain's
+    MX host and then on the domain.
+    '''
+    domain = email_addr[email_addr.rindex('@') + 1:].lower()
+
+    for host in (_get_mx_host(domain), domain):
+        if not host:
+            continue
+        for provider in _EMAIL_PROVIDERS:
+            if provider.hosts.search(host):
+                return provider
+
+    return _DEFAULT_EMAIL_PROVIDER
 
 
 def dump_to_exception_file(string):
