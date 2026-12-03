@@ -137,6 +137,7 @@ smtp       inet  n       -       y       -       -       smtpd
 
 127.0.0.1:2525 inet n    -       y       -       -       smtpd
     -o message_size_limit=0
+    -o cleanup_service_name=cleanup_send
     -o syslog_name=postfix2
     -o smtpd_tls_security_level=none
     -o smtpd_banner=localhost
@@ -154,6 +155,11 @@ smtp       inet  n       -       y       -       -       smtpd
     -o receive_override_options=no_unknown_recipient_checks,no_header_body_checks,no_milters
     -o mynetworks=127.0.0.0/8
     -o smtpd_authorized_xforward_hosts=127.0.0.0/8
+
+# The cleanup service enforces main.cf's message_size_limit, which is meant for
+# incoming email. Replies with attachments can be larger.
+cleanup_send unix n      -       y       -       0       cleanup
+    -o message_size_limit=0
 
 smtp       unix  -       -       y       -       -       smtp
     -o smtpd_tls_security_level=none
