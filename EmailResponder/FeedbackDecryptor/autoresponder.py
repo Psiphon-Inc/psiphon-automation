@@ -565,7 +565,7 @@ def go():
 
         if diagnostic_info is None:
             # The autoresponder collection has no TTL but diagnostic_info
-            # expires after 26 weeks, so a backlogged record can outlive the
+            # expires after 30 days, so a backlogged record can outlive the
             # document it points at. Nothing to judge and nothing to reply to.
             if not email_info:
                 logger.debug_log('go: diagnostic_info not found; skipping')

@@ -19,9 +19,8 @@
 There are currently three tables in our Mongo DB:
 
 - diagnostic_info: Holds diagnostic info sent by users. This typically includes
-  info about client version, OS, server response time, etc. Data in this table
-  is permanent. The idea is that we can mine it to find out relationships
-  between Psiphon performance and user environment.
+  info about client version, OS, server response time, etc. Records expire
+  after DIAGNOSTIC_DATA_LIFETIME_SECS (30 days).
 
 - email_diagnostic_info: This is a little less concrete. The short version is:
   This table indicates that a particular diagnostic_info record should be
@@ -36,6 +35,7 @@ There are currently three tables in our Mongo DB:
 import datetime
 import os
 from pymongo import MongoClient
+from pymongo.errors import OperationFailure
 import numpy
 from functools import reduce
 
@@ -45,9 +45,8 @@ import logger
 # The collections in our Mongo DB
 #
 # `diagnostic_info` holds diagnostic info sent by users. This typically includes info about
-# client version, OS, server response time, etc. Data in this table is
-# permanent. The idea is that we can mine it to find out relationships between
-# Psiphon performance and user environment.
+# client version, OS, server response time, etc. Records expire after
+# DIAGNOSTIC_DATA_LIFETIME_SECS (30 days).
 #
 # `email_diagnostic_info` indicates that a particlar diagnostic_info record should be
 # formatted and emailed. It might also record additional information (like the
@@ -85,25 +84,41 @@ def _db():
 # Create any necessary indexes
 #
 
+_INDEX_OPTIONS_CONFLICT = 85
+
+def _ensure_ttl_index(collection, field, lifetime_secs):
+    '''
+    Creates a TTL index on `field`. If the index already exists with a different
+    expiry, Mongo refuses to recreate it, so change the expiry in place instead.
+    '''
+    try:
+        collection.create_index(field, expireAfterSeconds=lifetime_secs)
+    except OperationFailure as e:
+        if e.code != _INDEX_OPTIONS_CONFLICT:
+            raise
+        collection.database.command(
+            'collMod', collection.name,
+            index={'keyPattern': {field: 1}, 'expireAfterSeconds': lifetime_secs})
+
 # This index is used for iterating through the diagnostic_info store, and
 # for stats queries.
 # It's also a TTL index, and purges old records.
-DIAGNOSTIC_DATA_LIFETIME_SECS = 60*60*24*7*26  # half a year
-_db().diagnostic_info.create_index('datetime', expireAfterSeconds=DIAGNOSTIC_DATA_LIFETIME_SECS)
+DIAGNOSTIC_DATA_LIFETIME_SECS = 60*60*24*30  # 30 days
+_ensure_ttl_index(_db().diagnostic_info, 'datetime', DIAGNOSTIC_DATA_LIFETIME_SECS)
 
 # We use a TTL index on the response_blacklist collection, to expire records.
 _BLACKLIST_LIFETIME_SECS = 60*60*24  # one day
-_db().response_blacklist.create_index('datetime', expireAfterSeconds=_BLACKLIST_LIFETIME_SECS)
+_ensure_ttl_index(_db().response_blacklist, 'datetime', _BLACKLIST_LIFETIME_SECS)
 
 # Add a TTL index to the errors store.
-_ERRORS_LIFETIME_SECS = 60*60*24*7*26  # half a year
-_db().errors.create_index('datetime', expireAfterSeconds=_ERRORS_LIFETIME_SECS)
+_ERRORS_LIFETIME_SECS = 60*60*24*30  # 30 days
+_ensure_ttl_index(_db().errors, 'datetime', _ERRORS_LIFETIME_SECS)
 
 # Add a TTL index to the email_diagnostic_info store. We don't want queued items to live
 # forever, because a) we don't want to fall so far behind in email that we're only getting
 # old items; and b) eventually the underlying diagnostic data will be purged from the diagnostic_info store.
 _EMAIL_DIAGNOSTIC_INFO_LIFETIME_SECS = 24*60*60  # one day
-_db().email_diagnostic_info.create_index('datetime', expireAfterSeconds=_EMAIL_DIAGNOSTIC_INFO_LIFETIME_SECS)
+_ensure_ttl_index(_db().email_diagnostic_info, 'datetime', _EMAIL_DIAGNOSTIC_INFO_LIFETIME_SECS)
 
 # More lookup indexes
 _db().diagnostic_info.create_index('Metadata.platform')
