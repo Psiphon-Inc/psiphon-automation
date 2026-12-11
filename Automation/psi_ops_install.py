@@ -1198,7 +1198,7 @@ def install_TCS_firewall_rules(host, servers, TCS_psiphond_config_values, ssh_ip
     nat_postrouting_rules = [
 
         '-A POSTROUTING -s 10.0.0.0/8 -o en+ -j MASQUERADE',
-        '-A POSTROUTING -s 10.0.0.0/8 -o eth+ -j MASQUERADE'
+        '-A POSTROUTING -s 10.0.0.0/8 -o eth+ -j MASQUERADE',
         '-A POSTROUTING -s 10.0.0.0/8 -o net+ -j MASQUERADE'
 
     ]
