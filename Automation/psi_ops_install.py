@@ -1150,8 +1150,10 @@ def install_TCS_firewall_rules(host, servers, TCS_psiphond_config_values, ssh_ip
         '-A FORWARD -s 10.0.0.0/8 -d 10.0.0.0/8 -j DROP',
         '-A FORWARD -s 10.0.0.0/8 -o en+ -j ACCEPT',
         '-A FORWARD -s 10.0.0.0/8 -o eth+ -j ACCEPT',
+        '-A FORWARD -s 10.0.0.0/8 -o net+ -j ACCEPT',
         '-A FORWARD -d 10.0.0.0/8 -i en+ -j ACCEPT',
         '-A FORWARD -d 10.0.0.0/8 -i eth+ -j ACCEPT',
+        '-A FORWARD -d 10.0.0.0/8 -i net+ -j ACCEPT',
         '-A FORWARD -j DROP'
 
     ]
@@ -1197,6 +1199,7 @@ def install_TCS_firewall_rules(host, servers, TCS_psiphond_config_values, ssh_ip
 
         '-A POSTROUTING -s 10.0.0.0/8 -o en+ -j MASQUERADE',
         '-A POSTROUTING -s 10.0.0.0/8 -o eth+ -j MASQUERADE'
+        '-A POSTROUTING -s 10.0.0.0/8 -o net+ -j MASQUERADE'
 
     ]
 
